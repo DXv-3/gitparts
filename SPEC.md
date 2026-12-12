@@ -61,10 +61,11 @@ Beyond ~15–20 named tools: MCP wrappers around tier-1 CLIs, VS Code extensions
 
 ## 3. Verified Code State
 
-Changes made this session (working tree, uncommitted):
+Changes made this session (committed to branch `qwen-code-ab3f2c36-a235-4575-bd07-4e44f13f843f`, snapshots `65c90d1` + `bb81611`; +209/−1 vs `main`):
 
 1. **picker.html** — removed dead `id="queueEmpty"` (element referenced nowhere in JS or CSS).
-2. **tests/smoke.js** — added. 14 assertions, all passing. Coverage: `parseRepo` input variants, binary detection from content bytes, fence escalation logic, bundle structure/provenance formatting, budget arithmetic.
+2. **tests/smoke.js** — added. 119 lines, 14 assertions, all passing (`node tests/smoke.js`). Coverage: `parseRepo` input variants, binary detection from content bytes, fence escalation logic, bundle structure/provenance formatting, budget arithmetic.
+3. **SPEC.md** — added. This document.
 
 Verified nits:
 - `encBranch()` pre-assignment usage — harmless (value assigned before read is correct in all reachable paths).
@@ -72,7 +73,7 @@ Verified nits:
 - `parseRepo` edge case — documented known quirk; pathological inputs degrade to an explicit error, never wrong output.
 - Judge relative link — broken on root-domain deploy; accepted trade-off, fix at deploy time with absolute URL.
 
-Open items: commit the working tree; wire smoke tests into a pre-push hook or CI if the repo ever gets either.
+Open items: merge branch to `main`; wire smoke tests into a pre-push hook or CI if the repo ever gets either.
 
 ---
 
