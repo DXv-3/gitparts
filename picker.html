@@ -300,33 +300,58 @@ function bareCandidates(spec){
 }
 /* Extract import specs from JS/TS-family source. Handles ESM static/dynamic,
    aliased + namespace + destructured forms, CJS require(), and multi-line
-   specifier lists (comment-stripped first so commented imports don't leak). */
-function extractImports(content){
+   specifier lists (comment-stripped first so commented imports don't leak).
+   Side output: `out` receives {spec:[fromLine,toLine]} spans for the bundle's
+   line-anchor feature; callers that ignore it are unaffected. */
+function extractImports(content,out){
   var src=stripComments(content),specs=[],seen={};
-  var push=function(s){if(s!=null&&!seen[s]){seen[s]=1;specs.push(s)}};
+  var push=function(s,line,endLine){if(s==null)return;
+    if(!seen[s]){seen[s]=1;specs.push(s);if(out)out[s]=[line||1,endLine||line||1];}
+    else if(out&&line&&line<out[s][0])out[s][0]=line;};
+  var lineAt=function(idx){var n=1;for(var i=0;i<idx;i++)if(src.charCodeAt(i)===10)n++;return n};
   var re=/\bimport\s+(?:[\w$]+\s*,\s*)?(?:[\w$]+\s+from\s*|(?:\{[^}]*\}\s*)?|\*\s+as\s+[\w$]+\s+from\s+)?["']([^"']+)["']/g,m;
-  while((m=re.exec(src)))push(m[1]);
+  while((m=re.exec(src)))push(m[1],lineAt(m.index),lineAt(m.index+m[0].length-1));
   /* second pass: any "from 'spec'" tail the main pattern's ordering missed
      (default+named, multiline {...} lists) — push() dedupes. */
   re=/\bfrom\s*["']([^"']+)["']/g;
-  while((m=re.exec(src)))push(m[1]);
+  while((m=re.exec(src)))push(m[1],lineAt(m.index),lineAt(m.index+m[0].length-1));
   re=/\bexport\s+(?:\{[^}]*\}|\*)\s*(?:as\s+[\w$]+\s*)?from\s*["']([^"']+)["']/g;
-  while((m=re.exec(src)))push(m[1]);
+  while((m=re.exec(src)))push(m[1],lineAt(m.index),lineAt(m.index+m[0].length-1));
   re=/\brequire\s*\(\s*["']([^"']+)["']\s*\)/g;
-  while((m=re.exec(src)))push(m[1]);
+  while((m=re.exec(src)))push(m[1],lineAt(m.index),lineAt(m.index+m[0].length-1));
   re=/\bimport\s*\(\s*(?:\/\*[^*]*\*\/\s*)?["']([^"']+)["']/g;
-  while((m=re.exec(src)))push(m[1]);
+  while((m=re.exec(src)))push(m[1],lineAt(m.index),lineAt(m.index+m[0].length-1));
   return specs;
 }
-/* Python: "from pkg.mod import x" / "import a.b.c" / relative "from .mod import".
-   Dotted names map greedily to the longest real module file prefix. */
+/* Python: "from pkg.mod import x" / "import a.b.c" / relative "from .mod import"
+   AND "from . import x, y" (the imported names are modules of the current
+   package — each becomes its own candidate). Dotted names map greedily to the
+   longest real module file prefix in resolvePy. */
 function extractPyImports(content){
   var src=stripComments(content),names=[],seen={};
   var push=function(s){if(s&&!seen[s]){seen[s]=1;names.push(s)}};
-  var re=/^[ \t]*from\s+(\.*)([\w\.]*)\s+import\s+/gm,m;
-  while((m=re.exec(src)))push((m[1]||"")+(m[2]||""));
+  var re=/^[ \t]*from\s+(\.*)([\w\.]*)\s+import\s+([^\n#]+)/gm,m;
+  while((m=re.exec(src))){
+    var dots=m[1]||"",pkg=m[2]||"",tail=m[3].replace(/\\\s*\n/g," ");
+    if(!pkg&&dots){                                /* "from . import a, b" -> per-name relatives */
+      tail.split(",").forEach(function(raw){
+        var nm=raw.trim().split(/\s+as\s+/)[0].trim();
+        if(nm&&nm!=="*"&&!/[^\w.]/.test(nm))push(dots+nm);
+      });
+    }else{
+      push(dots+pkg);                              /* module path itself (or bare dots) */
+      /* "from pkg import core": `core` is either a submodule of pkg or a symbol
+         re-exported by pkg/__init__.py — the first reading needs it as its own
+         candidate so the transitive closure can reach it. resolvePy returns an
+         honest null when no such file exists, so symbols cost nothing. */
+      if(pkg){tail.split(",").forEach(function(raw){
+        var nm=raw.trim().split(/\s+as\s+/)[0].trim();
+        if(nm&&nm!=="*"&&!/[^\w.]/.test(nm))push(pkg+"."+nm);
+      })}
+    }
+  }
   re=/^[ \t]*import\s+([\w\.]+(?:\s*,\s*[\w\.]+)*)/gm;
-  while((m=re.exec(src)))m[1].split(",").forEach(function(p){push(p.trim())});
+  while((m=re.exec(src)))m[1].split(",").forEach(function(p){push(p.trim().split(/\s+as\s+/)[0].trim())});
   return names;
 }
 function resolvePy(name,dir,pathSet){
@@ -335,17 +360,16 @@ function resolvePy(name,dir,pathSet){
     var rest=name.slice(dots);
     var base=dirname(dir);
     for(var k=1;k<dots;k++)base=dirname(base);    /* from . = current pkg, .. = parent */
-    var parts=rest?rest.split("."):[];
-    /* Python relative-import semantics: "from . import x" resolves x inside the
-       CURRENT package (base), while "from .m import y" treats m as a module or
-       subpackage OF base — i.e. the last segment is the imported symbol, not a
-       file. Try both the direct candidate and the parent-dir fallbacks. */
-    var cand=parts.length?[base,parts.join("/")].filter(function(x){return x}).join("/"):(base+"/__init__");
-    var parent=parts.length>1?[base,parts.slice(0,-1).join("/")].filter(function(x){return x}).join("/"):base;
+    var parts=rest?rest.split("."):[],cand=null;
+    /* Python relative-import semantics, tried in order: (1) the dotted tail is
+       a module/subpackage OF base ("from .sub import mod" -> sub.py);
+       (2) the last segment is an imported symbol, not a file
+       ("from .pkg import mod" -> pkg/mod.py); (3) tail empty -> package init. */
     if(parts.length){
+      cand=[base,parts.join("/")].filter(function(x){return x}).join("/");
       if(pathSet[cand+".py"])return cand+".py";
       if(pathSet[cand+"/__init__.py"])return cand+"/__init__.py";
-      /* "from .pkg import mod" / "from ..a.b import c" — last segment is a symbol */
+      var parent=parts.length>1?[base,parts.slice(0,-1).join("/")].filter(function(x){return x}).join("/"):base;
       if(pathSet[parent+"/"+parts[parts.length-1]+".py"])return parent+"/"+parts[parts.length-1]+".py";
       return null;
     }
@@ -368,12 +392,18 @@ function suggestDeps(seeds,contents,pathSet){
     var content=contents[p];
     if(content==null) continue;                    /* unpicked seed (test hook) — skip */
     var dir=dirname(p),ext=(p.split(".").pop()||"").toLowerCase();
-    if(ext==="py")dir=p;                           /* py relative base needs the file's own dir, kept intact */
     var specs=[];
     if(ext==="py")specs=extractPyImports(content).map(function(s){return resolvePy(s,dir,pathSet)});
     else if(["js","mjs","cjs","jsx","ts","mts","cts","tsx","vue","svelte"].indexOf(ext)!==-1){
+      var isPy=p.endsWith(".py");                   /* py file reached through a JS-style relative spec */
       specs=extractImports(content).map(function(spec){
-        if(/^\.{1,2}(\/|$)/.test(spec))return resolveRelative(dir,spec,pathSet);
+        if(/^\.{1,2}(\/|$)/.test(spec)){
+          var r=isPy?resolvePy(spec.replace(/^\.+(\.)?/,"$1"),dir,pathSet):null;
+          if(r)return r;
+          r=resolveRelative(dir,spec,pathSet);
+          if(r)return r;                                   /* "./x.js" written with ext */
+          return resolveRelative(dir+".",spec,pathSet);    /* "../sub/mod.py": spec carried a file stem — retry its dirname as a dir */
+        }
         if(/^[\/~]/.test(spec))return null;
         var cands=bareCandidates(spec);
         for(var i=0;i<cands.length;i++)if(pathSet[cands[i]])return cands[i];
@@ -382,10 +412,10 @@ function suggestDeps(seeds,contents,pathSet){
     }
     specs.forEach(function(rp){
       if(!rp||rp===p||found[rp])return;
-      if(seeds.indexOf(rp)!==-1)return;            /* already picked by hand */
       found[rp]=1;queue.push(rp);                  /* transitive closure */
     });
   }
+  Object.keys(found).forEach(function(p){if(seeds.indexOf(p)!==-1)delete found[p]}); /* already-picked by hand — never suggested */
   return Object.keys(found).sort();
 }
 /* == dom layer below — needs a browser == */
