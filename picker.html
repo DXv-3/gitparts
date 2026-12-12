@@ -176,9 +176,16 @@ pre.preview{margin:14px 0 0;background:var(--kage-ink);color:var(--ink);border:1
     <section class="card" aria-label="Your bundle">
       <div class="section-head"><div><h2>2 · Order your bundle</h2><p>Drag by the handle, or use ↑ ↓. This order is the export order.</p></div><span class="count" id="queueCount">0 picked</span></div>
       <div style="height:14px"></div>
-      <div class="queue" id="queue"><div class="empty" id="queueEmpty"><strong>Nothing picked yet</strong>Add files from the list on the left. Every pick keeps a link back to its exact path and lines.</div></div>
+      <div class="queue" id="queue"><div class="empty"><strong>Nothing picked yet</strong>Add files from the list on the left. Every pick keeps a link back to its exact path and lines.</div></div>
       <div class="export-actions" style="margin-top:14px">
         <button class="btn ghost small" id="clearAllBtn" disabled>Clear all</button>
+      </div>
+      <div id="depPanel" class="card" style="display:none;margin-top:14px;padding:12px 14px">
+        <div class="section-head" style="margin-bottom:6px"><div><h2 style="font-size:15px">Imports found</h2><p id="depHint"></p></div></div>
+        <div id="depList"></div>
+        <div class="export-actions" style="margin-top:8px">
+          <button class="btn secondary small" id="addAllDepsBtn">Add all safe</button>
+        </div>
       </div>
 
       <div class="export">
@@ -241,8 +248,178 @@ function parseRepo(v){
   if(m) return {owner:m[1],repo:m[2],branch:m[3]||""};
   return null;
 }
+/* == dependency layer — pure, unit-tested by smoke section 9 ==
+   Regex-based import extraction (no tree-sitter in a zero-dep page). It is
+   an over/under-approximation, so it only ever SUGGESTS files — nothing is
+   auto-added to the bundle. Resolved deps get their real size from the tree
+   and run through the same binary gate as everything else. */
+var DEP_EXTS=["js","mjs","cjs","jsx","ts","mts","cts","tsx","vue","svelte","py"];
+/* stripComments: blank out line and block comment spans while preserving
+   newlines and string literals (a URL inside a string must never look like
+   a comment). */
+function stripComments(src){
+  var out="",i=0,n=src.length;
+  while(i<n){
+    var c=src[i],d=src[i+1];
+    if(c==="/"&&d==="/"){while(i<n&&src[i]!=="\n")i++;continue}
+    if(c==="/"&&d==="*"){out+=" ";i+=2;while(i<n&&!(src[i]==="*"&&src[i+1]==="/")){if(src[i]==="\n")out+="\n";i++}i=Math.min(n,i+2);continue}
+    if(c==='"'||c==="'"||c==="`"){
+      var q=c;out+=q;i++;
+      while(i<n&&src[i]!==q){if(src[i]==="\\"){out+=src[i]+(src[i+1]||"");i+=2;continue}if(src[i]==="\n"){if(q!=="`")break;out+="\n";i++;continue}out+=src[i];i++}
+      if(i<n){out+=q;i++}
+      continue;
+    }
+    out+=c;i++;
+  }
+  return out;
+}
+function dirname(p){var i=p.lastIndexOf("/");return i===-1?"":p.slice(0,i)}
+function joinPath(base,rel){
+  var segs=(base?base+"/":"")+rel;
+  var depth=segs.startsWith("../");
+  var out=segs.split("/").filter(function(s){return s&&s!=="."});
+  var res=[];
+  out.forEach(function(s){if(s===".."&&res.length&&res[res.length-1]!==".."){res.pop()}else res.push(s)});
+  return {path:res.join("/"),escaped:depth};
+}
+/* resolveRelative("./x" | "../y/z", without or with extension) -> repo path or null */
+function resolveRelative(fromDir,spec,pathSet){
+  if(!/^\.{1,2}\//.test(spec)&&spec!=="."&&spec!==".."&&!/^\.\.(\/|$)/.test(spec)) return null;
+  var r=joinPath(fromDir,spec);
+  if(r.escaped) return null;                       /* left the repo — unresolvable */
+  if(pathSet[r.path]) return r.path;
+  for(var i=0;i<DEP_EXTS.length;i++){if(pathSet[r.path+"."+DEP_EXTS[i]])return r.path+"."+DEP_EXTS[i]}
+  for(var j=0;j<DEP_EXTS.length;j++){var idx=r.path+"/index."+DEP_EXTS[j];if(pathSet[idx])return idx}
+  return null;                                    /* dir-only / extensionless miss = honest null */
+}
+/* bare spec -> repo-relative candidate paths (npm scope "@org/pkg" included) */
+function bareCandidates(spec){
+  var base=spec.replace(/^@[^\/]+\//,"").split("/")[0];
+  if(!base) return [];
+  return ["package.json","node_modules/"+spec,"node_modules/"+base,base];
+}
+/* Extract import specs from JS/TS-family source. Handles ESM static/dynamic,
+   aliased + namespace + destructured forms, CJS require(), and multi-line
+   specifier lists (comment-stripped first so commented imports don't leak).
+   Side output: `out` receives {spec:[fromLine,toLine]} spans for the bundle's
+   line-anchor feature; callers that ignore it are unaffected. */
+function extractImports(content,out){
+  var src=stripComments(content),specs=[],seen={};
+  var push=function(s,line,endLine){if(s==null)return;
+    if(!seen[s]){seen[s]=1;specs.push(s);if(out)out[s]=[line||1,endLine||line||1];}
+    else if(out&&line&&line<out[s][0])out[s][0]=line;};
+  var lineAt=function(idx){var n=1;for(var i=0;i<idx;i++)if(src.charCodeAt(i)===10)n++;return n};
+  var re=/\bimport\s+(?:[\w$]+\s*,\s*)?(?:[\w$]+\s+from\s*|(?:\{[^}]*\}\s*)?|\*\s+as\s+[\w$]+\s+from\s+)?["']([^"']+)["']/g,m;
+  while((m=re.exec(src)))push(m[1],lineAt(m.index),lineAt(m.index+m[0].length-1));
+  /* second pass: any "from 'spec'" tail the main pattern's ordering missed
+     (default+named, multiline {...} lists) — push() dedupes. */
+  re=/\bfrom\s*["']([^"']+)["']/g;
+  while((m=re.exec(src)))push(m[1],lineAt(m.index),lineAt(m.index+m[0].length-1));
+  re=/\bexport\s+(?:\{[^}]*\}|\*)\s*(?:as\s+[\w$]+\s*)?from\s*["']([^"']+)["']/g;
+  while((m=re.exec(src)))push(m[1],lineAt(m.index),lineAt(m.index+m[0].length-1));
+  re=/\brequire\s*\(\s*["']([^"']+)["']\s*\)/g;
+  while((m=re.exec(src)))push(m[1],lineAt(m.index),lineAt(m.index+m[0].length-1));
+  re=/\bimport\s*\(\s*(?:\/\*[^*]*\*\/\s*)?["']([^"']+)["']/g;
+  while((m=re.exec(src)))push(m[1],lineAt(m.index),lineAt(m.index+m[0].length-1));
+  return specs;
+}
+/* Python: "from pkg.mod import x" / "import a.b.c" / relative "from .mod import"
+   AND "from . import x, y" (the imported names are modules of the current
+   package — each becomes its own candidate). Dotted names map greedily to the
+   longest real module file prefix in resolvePy. */
+function extractPyImports(content){
+  var src=stripComments(content),names=[],seen={};
+  var push=function(s){if(s&&!seen[s]){seen[s]=1;names.push(s)}};
+  var re=/^[ \t]*from\s+(\.*)([\w\.]*)\s+import\s+([^\n#]+)/gm,m;
+  while((m=re.exec(src))){
+    var dots=m[1]||"",pkg=m[2]||"",tail=m[3].replace(/\\\s*\n/g," ");
+    if(!pkg&&dots){                                /* "from . import a, b" -> per-name relatives */
+      tail.split(",").forEach(function(raw){
+        var nm=raw.trim().split(/\s+as\s+/)[0].trim();
+        if(nm&&nm!=="*"&&!/[^\w.]/.test(nm))push(dots+nm);
+      });
+    }else{
+      push(dots+pkg);                              /* module path itself (or bare dots) */
+      /* "from pkg import core": `core` is either a submodule of pkg or a symbol
+         re-exported by pkg/__init__.py — the first reading needs it as its own
+         candidate so the transitive closure can reach it. resolvePy returns an
+         honest null when no such file exists, so symbols cost nothing. */
+      if(pkg){tail.split(",").forEach(function(raw){
+        var nm=raw.trim().split(/\s+as\s+/)[0].trim();
+        if(nm&&nm!=="*"&&!/[^\w.]/.test(nm))push(pkg+"."+nm);
+      })}
+    }
+  }
+  re=/^[ \t]*import\s+([\w\.]+(?:\s*,\s*[\w\.]+)*)/gm;
+  while((m=re.exec(src)))m[1].split(",").forEach(function(p){push(p.trim().split(/\s+as\s+/)[0].trim())});
+  return names;
+}
+function resolvePy(name,dir,pathSet){
+  if(name.indexOf(".")===0){                      /* relative import */
+    var dots=0;while(name[dots]===".")dots++;
+    var rest=name.slice(dots);
+    var base=dirname(dir);
+    for(var k=1;k<dots;k++)base=dirname(base);    /* from . = current pkg, .. = parent */
+    var parts=rest?rest.split("."):[],cand=null;
+    /* Python relative-import semantics, tried in order: (1) the dotted tail is
+       a module/subpackage OF base ("from .sub import mod" -> sub.py);
+       (2) the last segment is an imported symbol, not a file
+       ("from .pkg import mod" -> pkg/mod.py); (3) tail empty -> package init. */
+    if(parts.length){
+      cand=[base,parts.join("/")].filter(function(x){return x}).join("/");
+      if(pathSet[cand+".py"])return cand+".py";
+      if(pathSet[cand+"/__init__.py"])return cand+"/__init__.py";
+      var parent=parts.length>1?[base,parts.slice(0,-1).join("/")].filter(function(x){return x}).join("/"):base;
+      if(pathSet[parent+"/"+parts[parts.length-1]+".py"])return parent+"/"+parts[parts.length-1]+".py";
+      return null;
+    }
+    return pathSet[base+"/__init__.py"]?base+"/__init__.py":null;
+  }
+  var segs=name.split("."),best=null;
+  for(var i=segs.length;i>0;i--){
+    var p=segs.slice(0,i).join("/");
+    if(pathSet[p+".py"]){best=p+".py";break}
+    if(pathSet[p+"/__init__.py"]){best=p+"/__init__.py";break}
+  }
+  return best;
+}
+/* Pure core: given picked paths + contents + full file set, return suggested
+   dependency paths not already picked. No fetches, no DOM. */
+function suggestDeps(seeds,contents,pathSet){
+  var found={},queue=seeds.slice();
+  while(queue.length){
+    var p=queue.shift();
+    var content=contents[p];
+    if(content==null) continue;                    /* unpicked seed (test hook) — skip */
+    var dir=dirname(p),ext=(p.split(".").pop()||"").toLowerCase();
+    var specs=[];
+    if(ext==="py")specs=extractPyImports(content).map(function(s){return resolvePy(s,dir,pathSet)});
+    else if(["js","mjs","cjs","jsx","ts","mts","cts","tsx","vue","svelte"].indexOf(ext)!==-1){
+      var isPy=p.endsWith(".py");                   /* py file reached through a JS-style relative spec */
+      specs=extractImports(content).map(function(spec){
+        if(/^\.{1,2}(\/|$)/.test(spec)){
+          var r=isPy?resolvePy(spec.replace(/^\.+(\.)?/,"$1"),dir,pathSet):null;
+          if(r)return r;
+          r=resolveRelative(dir,spec,pathSet);
+          if(r)return r;                                   /* "./x.js" written with ext */
+          return resolveRelative(dir+".",spec,pathSet);    /* "../sub/mod.py": spec carried a file stem — retry its dirname as a dir */
+        }
+        if(/^[\/~]/.test(spec))return null;
+        var cands=bareCandidates(spec);
+        for(var i=0;i<cands.length;i++)if(pathSet[cands[i]])return cands[i];
+        return null;                               /* external package — not in repo */
+      });
+    }
+    specs.forEach(function(rp){
+      if(!rp||rp===p||found[rp])return;
+      found[rp]=1;queue.push(rp);                  /* transitive closure */
+    });
+  }
+  Object.keys(found).forEach(function(p){if(seeds.indexOf(p)!==-1)delete found[p]}); /* already-picked by hand — never suggested */
+  return Object.keys(found).sort();
+}
 /* == dom layer below — needs a browser == */
-var state={owner:"",repo:"",branch:"",files:[],selected:[],cache:{},budget:32000,fetching:{},loading:false};
+var state={owner:"",repo:"",branch:"",files:[],selected:[],cache:{},budget:32000,fetching:{},loading:false,suggested:[]};
 var $=function(id){return document.getElementById(id)};
 function showStatus(msg,type){var el=$("status");el.textContent=msg;el.className="status show "+(type||"info")}
 function toast(msg){var t=$("toast");t.textContent=msg;t.classList.add("show");setTimeout(function(){t.classList.remove("show")},1800)}
@@ -305,7 +482,7 @@ function renderQueue(){
         if(act==="remove"){state.selected=state.selected.filter(function(p){return p!==path});}
         if(act==="up"&&idx>0){var t=state.selected[idx-1];state.selected[idx-1]=path;state.selected[idx]=t;}
         if(act==="down"&&idx<state.selected.length-1){var t2=state.selected[idx+1];state.selected[idx+1]=path;state.selected[idx]=t2;}
-        renderQueue();renderFiles();
+        renderQueue();renderFiles();refreshDeps();
       });
     });
     item.addEventListener("dragstart",function(e){item.classList.add("dragging");e.dataTransfer.setData("text/plain",path);e.dataTransfer.effectAllowed="move"});
@@ -317,6 +494,9 @@ function renderQueue(){
   });
   renderBudget();
 }
+/* Dependency suggestions (DOM layer): recompute after every queue change.
+   Nothing auto-adds — each suggestion is a row with an explicit + button,
+   flagged when GitHub's tree says it's binary/oversized. */
 async function addFile(f){
   if(state.selected.indexOf(f.path)!==-1) return;
   if(state.fetching[f.path]){ showStatus("Already fetching "+f.path+" — one sec.","info"); return; }
@@ -334,7 +514,7 @@ async function addFile(f){
     state.cache[f.path]={content:text,lines:lines,tokens:tokensFromText(text)};
     state.selected.push(f.path);
     showStatus("Added "+f.path+" — "+(lines?fmt(lines)+" lines":"empty file")+", ~"+fmt(state.cache[f.path].tokens)+" tokens.","ok");
-    renderQueue();renderFiles();
+    renderQueue();renderFiles();refreshDeps();
     if(usedTokens()>state.budget) toast("Over budget — trim before export");
   }catch(e){
     var why=(e&&e.name==="AbortError")?"timed out (20s)":(e&&e.message||"unknown error");
@@ -344,13 +524,38 @@ async function addFile(f){
     delete state.fetching[f.path];
   }
 }
+function refreshDeps(){
+  if(!state.selected.length){state.suggested=[];renderDeps();return}
+  var pathSet={};state.files.forEach(function(f){pathSet[f.path]=f});
+  var contents={};state.selected.forEach(function(p){var c=state.cache[p];if(c)contents[p]=c.content});
+  state.suggested=suggestDeps(state.selected.slice(),contents,pathSet);
+  renderDeps();
+}
+function renderDeps(){
+  var panel=$("depPanel");
+  if(!state.suggested.length){panel.style.display="none";return}
+  panel.style.display="block";
+  $("depHint").textContent="Files these imports pull in that aren't picked yet — regex-based, so treat as hints. Nothing is added without your tap.";
+  var list=$("depList");list.innerHTML="";
+  state.suggested.forEach(function(path){
+    var f=(state.files.filter(function(x){return x.path===path})[0])||{path:path,size:0};
+    var bin=isLikelyBinary(f.path,f.size);
+    var row=document.createElement("div");row.className="filerow";
+    row.innerHTML='<button class="addbtn" aria-label="Add dependency">+</button><div class="path"><b></b><span></span></div>';
+    row.querySelector("b").textContent=path;
+    row.querySelector("span").textContent="imported · "+fmt(f.size)+" B · ~"+fmt(estTokensFromSize(f.size))+" tokens"+(bin?" · binary / too large":"");
+    var btn=row.querySelector(".addbtn");btn.disabled=bin;
+    btn.addEventListener("click",function(){addFile(f)});
+    list.appendChild(row);
+  });
+}
 async function loadRepo(){
   var parsed=parseRepo($("repoInput").value);
   if(!parsed){showStatus("That doesn’t look like a GitHub repo. Paste https://github.com/owner/repo or owner/repo.","err");return}
   if(state.loading) return;  // Enter key can fire while the button is disabled
   state.loading=true;
   $("loadBtn").disabled=true; $("loadBtn").textContent="Loading…";
-  state.selected=[];state.cache={};renderQueue();
+  state.selected=[];state.cache={};state.suggested=[];renderQueue();renderDeps();
   try{
     var infoRes=await fetch("https://api.github.com/repos/"+parsed.owner+"/"+parsed.repo);
     if(infoRes.status===404) throw new Error("Repo not found. If it exists, it’s private — private repos are out of scope for this version.");
@@ -413,7 +618,17 @@ $("repoInput").addEventListener("keydown",function(e){if(e.key==="Enter")loadRep
 document.querySelectorAll("[data-example]").forEach(function(b){b.addEventListener("click",function(){$("repoInput").value=b.dataset.example;loadRepo()})});
 $("searchInput").addEventListener("input",renderFiles);
 $("clearSearchBtn").addEventListener("click",function(){$("searchInput").value="";renderFiles()});
-$("clearAllBtn").addEventListener("click",function(){state.selected=[];renderQueue();renderFiles();$("preview").style.display="none"});
+$("clearAllBtn").addEventListener("click",function(){state.selected=[];renderQueue();renderFiles();refreshDeps();$("preview").style.display="none"});
+/* Add all safe: queue every non-binary suggestion at once, one fetch each.
+   Rate limits (about 60/hr unauthenticated) are the honest ceiling here. */
+$("addAllDepsBtn").addEventListener("click",async function(){
+  var btn=$("addAllDepsBtn");btn.disabled=true;
+  var pathSet={};state.files.forEach(function(f){pathSet[f.path]=f});
+  var safe=state.suggested.filter(function(p){var f=pathSet[p];return f&&!isLikelyBinary(f.path,f.size)});
+  for(var i=0;i<safe.length;i++)await addFile({path:safe[i]});
+  toast("Added "+safe.length+" import"+(safe.length===1?"":"s")+" — check the budget");
+  btn.disabled=false;
+});
 function syncBudget(v){var n=Math.max(500,Math.min(1000000,parseInt(v,10)||32000));state.budget=n;$("budgetRange").value=Math.min(200000,n);$("budgetInput").value=n;renderBudget(); if(state.selected.length) $("preview").textContent=buildBundle()}
 $("budgetRange").addEventListener("input",function(e){syncBudget(e.target.value)});
 $("budgetInput").addEventListener("change",function(e){syncBudget(e.target.value)});
